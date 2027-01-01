@@ -693,6 +693,8 @@ try {
     designerScript,
     sharedSignatureScript,
     nativeCli,
+    portableFileSave,
+    inPlaceSaveScript,
   ] = await Promise.all([
     readFile(path.join(root, 'src/provider/handlers/officeContent.ts'), 'utf8'),
     readFile(path.join(root, 'src/provider/compress/commonHandler.ts'), 'utf8'),
@@ -705,6 +707,8 @@ try {
     readFile(path.join(root, 'scripts/apply-vba-designer.ps1'), 'utf8'),
     readFile(path.join(root, 'scripts/ooxml-package-signature.ps1'), 'utf8'),
     readFile(path.join(root, 'native/vba-writeback/cli.py'), 'utf8'),
+    readFile(path.join(root, 'src/provider/portableFileSave.ts'), 'utf8'),
+    readFile(path.join(root, 'scripts/save-workbook-in-place.ps1'), 'utf8'),
   ]);
 
   assert.ok(
@@ -732,6 +736,54 @@ try {
     'source and existing virtual Save As target must be checked before overwrite',
   );
   assert.match(commonHandler, /package-signature-verification/);
+  assert.match(
+    commonHandler,
+    /uri\.scheme === 'file' && process\.platform === 'win32'[\s\S]+?saveWindowsWorkbookInPlace/,
+    'Windows in-place saves must use the identity-bound local writer',
+  );
+  assert.match(
+    commonHandler,
+    /sourceSnapshot: loadedLocalFileSnapshot[\s\S]+?pendingSave\?\.sourceSnapshot/,
+    'the host-authorized save must retain the loaded file identity across asynchronous rendering',
+  );
+  assert.match(
+    commonHandler,
+    /target\.scheme === 'file' && process\.platform === 'win32'[\s\S]+?if \(savingInPlace\)[\s\S]+?saveWindowsWorkbookInPlace/,
+    'same-path Windows Save As must use the identity-bound local writer',
+  );
+  assert.match(
+    commonHandler,
+    /getExistingLocalFileIdentityForMutation\(target\)[\s\S]+?existingWindowsTarget[\s\S]+?saveWindowsWorkbookInPlace/,
+    'existing Windows Save As targets must be inspected and identity-bound',
+  );
+  assert.match(commonHandler, /createWindowsWorkbookExclusive\(target\.fsPath, bytes\)/);
+  assert.match(
+    officeContentSource,
+    /handle\.stat\(\{ bigint: true \}\)[\s\S]+?volumeSerialNumber: before\.dev\.toString\(\)[\s\S]+?fileId: before\.ino\.toString\(\)/,
+    'the loaded workbook snapshot must retain its Windows volume and file identity',
+  );
+  assert.match(
+    officeContentSource,
+    /getLocalSnapshotReadOnlyState[\s\S]+?hasOoxmlPackageSignatureBytes\(bytes, uri\.fsPath\)/,
+    'the signature decision must inspect the same bytes bound to the loaded identity',
+  );
+  assert.match(portableFileSave, /fs\.open\(filePath, 'wx\+'\)/);
+  assert.match(portableFileSave, /expected\.linkCount !== '1'/);
+  assert.match(portableFileSave, /ExpectedVolumeSerialNumber/);
+  assert.match(portableFileSave, /ExpectedFileId/);
+  assert.match(inPlaceSaveScript, /FILE_FLAG_OPEN_REPARSE_POINT/);
+  assert.match(inPlaceSaveScript, /FILE_SHARE_READ/);
+  assert.doesNotMatch(inPlaceSaveScript, /FILE_SHARE_DELETE/);
+  assert.match(inPlaceSaveScript, /Identity\.NumberOfLinks -ne 1/);
+  assert.match(inPlaceSaveScript, /Get-BytesSha256 \$originalBytes/);
+  assert.match(inPlaceSaveScript, /Write-LockedStreamBytes \$sourceStream \$payloadBytes/);
+  assert.match(inPlaceSaveScript, /Get-AclState/);
+  assert.match(inPlaceSaveScript, /Get-NamedStreamState/);
+  assert.match(
+    inPlaceSaveScript,
+    /metadataAfter\.Acl -cne \$metadataBefore\.Acl[\s\S]+?metadataAfter\.NamedStreams -cne \$metadataBefore\.NamedStreams/,
+    'the same-handle save must verify ACL and alternate-stream preservation',
+  );
   assert.match(excelView, /blocksSaveAs[\s\S]+?package-signature/);
   assert.match(excelView, /packageSignatureWriteBlocked/);
   assert.match(

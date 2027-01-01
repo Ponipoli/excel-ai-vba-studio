@@ -55,6 +55,7 @@ const required = [
   'scripts/ooxml-package-signature.ps1',
   'scripts/open-excel-developer.ps1',
   'scripts/prepare-macro-workbook.ps1',
+  'scripts/save-workbook-in-place.ps1',
   'bin/win32-x64/excel-ai-vba-writeback.exe',
 ];
 for (const file of required) {
