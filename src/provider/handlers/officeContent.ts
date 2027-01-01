@@ -9,6 +9,8 @@ import {
     isOoxmlPackagePath,
     MAX_VIRTUAL_OOXML_PACKAGE_BYTES,
 } from '@/common/ooxmlPackageSignature';
+import type { LocalFileIdentitySnapshot } from '@/provider/portableFileSave';
+import { createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import { basename, extname } from 'path';
 import { Uri, workspace } from 'vscode';
@@ -150,6 +152,49 @@ export async function getEmbeddedSpreadsheetReadOnlyState(
     return { readOnly: false };
 }
 
+async function getLocalSnapshotReadOnlyState(
+    uri: Uri,
+    bytes: Uint8Array
+): Promise<{
+    readOnly: boolean;
+    readOnlyReason?: EmbeddedSpreadsheetReadOnlyReason;
+}> {
+    if (isOoxmlPackagePath(uri.fsPath)) {
+        try {
+            if (await hasOoxmlPackageSignatureBytes(bytes, uri.fsPath)) {
+                return {
+                    readOnly: true,
+                    readOnlyReason: 'package-signature',
+                };
+            }
+        } catch {
+            return {
+                readOnly: true,
+                readOnlyReason: 'package-signature-verification',
+            };
+        }
+    }
+    if (await isUriReadOnly(uri)) {
+        return {
+            readOnly: true,
+            readOnlyReason: 'file-permissions',
+        };
+    }
+    if (supportsNativeMacroEditing(uri)) {
+        return {
+            readOnly: false,
+            readOnlyReason: 'native-excel-editing',
+        };
+    }
+    if (requiresNativeExcelForEditing(uri)) {
+        return {
+            readOnly: true,
+            readOnlyReason: 'macro-preservation',
+        };
+    }
+    return { readOnly: false };
+}
+
 export function isVirtualUri(uri: Uri): boolean {
     return uri.scheme !== 'file';
 }
@@ -159,19 +204,29 @@ export function buildDocumentCacheId(uri: Uri): string {
     return `${uri.scheme}:${uri.toString()}`;
 }
 
-async function readStableLocalFileBytes(
+async function readStableLocalFileSnapshot(
     filePath: string,
     maximumBytes: number,
     label: string,
     allowEmpty: boolean,
-): Promise<Uint8Array> {
+): Promise<{
+    bytes: Uint8Array;
+    identity: LocalFileIdentitySnapshot;
+}> {
     const handle = await fs.open(filePath, 'r');
     try {
-        const before = await handle.stat();
-        if ((!allowEmpty && before.size <= 0) || before.size > maximumBytes) {
+        const before = await handle.stat({ bigint: true });
+        if (!before.isFile()) {
+            throw new Error(`${label} is not a regular file.`);
+        }
+        if (
+            (!allowEmpty && before.size <= 0n) ||
+            before.size > BigInt(maximumBytes)
+        ) {
             throw new Error(`${label} has an invalid size (limit: ${maximumBytes} bytes).`);
         }
-        const buffer = Buffer.allocUnsafe(before.size);
+        const expectedSize = Number(before.size);
+        const buffer = Buffer.allocUnsafe(expectedSize);
         let offset = 0;
         while (offset < buffer.byteLength) {
             const { bytesRead } = await handle.read(
@@ -183,13 +238,60 @@ async function readStableLocalFileBytes(
             if (bytesRead === 0) break;
             offset += bytesRead;
         }
-        const after = await handle.stat();
-        if (offset !== before.size || after.size !== before.size) {
-            throw new Error(`${label} changed size while it was read.`);
+        const after = await handle.stat({ bigint: true });
+        if (
+            offset !== expectedSize ||
+            after.size !== before.size ||
+            after.dev !== before.dev ||
+            after.ino !== before.ino ||
+            after.nlink !== before.nlink ||
+            after.mtimeNs !== before.mtimeNs ||
+            after.ctimeNs !== before.ctimeNs
+        ) {
+            throw new Error(`${label} changed while it was read.`);
         }
-        return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+        const bytes = new Uint8Array(
+            buffer.buffer,
+            buffer.byteOffset,
+            buffer.byteLength
+        );
+        return {
+            bytes,
+            identity: {
+                sourceSha256: createHash('sha256').update(bytes).digest('hex'),
+                volumeSerialNumber: before.dev.toString(),
+                fileId: before.ino.toString(),
+                linkCount: before.nlink.toString(),
+            },
+        };
     } finally {
         await handle.close();
+    }
+}
+
+export async function getExistingLocalFileIdentityForMutation(
+    uri: Uri
+): Promise<LocalFileIdentitySnapshot | undefined> {
+    if (uri.scheme !== 'file') {
+        throw new Error('A local file identity requires a file URI.');
+    }
+    try {
+        const snapshot = await readStableLocalFileSnapshot(
+            uri.fsPath,
+            MAX_LOCAL_OFFICE_OPEN_BYTES,
+            'Save As destination',
+            true
+        );
+        await assertOoxmlPackageUnsignedBytesForMutation(
+            snapshot.bytes,
+            uri.fsPath
+        );
+        return snapshot.identity;
+    } catch (error) {
+        if (isFileNotFoundError(error)) {
+            return undefined;
+        }
+        throw error;
     }
 }
 
@@ -203,7 +305,14 @@ export async function readUriBytesWithLimit(
         throw new Error('Office read limit is invalid.');
     }
     if (uri.scheme === 'file') {
-        return readStableLocalFileBytes(uri.fsPath, maximumBytes, label, allowEmpty);
+        return (
+            await readStableLocalFileSnapshot(
+                uri.fsPath,
+                maximumBytes,
+                label,
+                allowEmpty
+            )
+        ).bytes;
     }
     const stat = await workspace.fs.stat(uri);
     if ((!allowEmpty && stat.size <= 0) || stat.size > maximumBytes) {
@@ -274,30 +383,51 @@ export async function emitFileOfficeOpen(
     handler: Handler,
     uri: Uri,
     snapshot?: OfficeOpenSnapshot
-): Promise<void> {
-    const readOnlyState = await getEmbeddedSpreadsheetReadOnlyState(uri);
+): Promise<LocalFileIdentitySnapshot | undefined> {
     const basePayload = {
         ext: extname(uri.fsPath),
         path: uri.toString(),
         fileName: basename(uri.fsPath),
         scheme: uri.scheme,
         documentCacheId: buildDocumentCacheId(uri),
-        ...readOnlyState,
         nonce: Date.now(),
     };
 
     try {
-        const data = await readUriBytes(uri);
+        const localSnapshot = await readStableLocalFileSnapshot(
+            uri.fsPath,
+            MAX_LOCAL_OFFICE_OPEN_BYTES,
+            'Office file',
+            true
+        );
+        const readOnlyState = await getLocalSnapshotReadOnlyState(
+            uri,
+            localSnapshot.bytes
+        );
         handler.emit('open', {
             ...basePayload,
             ...snapshot,
-            bufferBase64: bytesToPayloadBase64(data),
+            ...readOnlyState,
+            sourceSha256: localSnapshot.identity.sourceSha256,
+            bufferBase64: bytesToPayloadBase64(localSnapshot.bytes),
         });
+        if (
+            readOnlyState.readOnlyReason === 'package-signature' ||
+            readOnlyState.readOnlyReason === 'package-signature-verification'
+        ) {
+            return undefined;
+        }
+        return localSnapshot.identity;
     } catch (error) {
         handler.emit('open', {
             ...basePayload,
             ...snapshot,
+            readOnly: true,
+            readOnlyReason: isOoxmlPackagePath(uri.fsPath)
+                ? 'package-signature-verification'
+                : 'file-permissions',
             error: error instanceof Error ? error.message : 'Failed to read file',
         });
+        return undefined;
     }
 }

@@ -7,11 +7,17 @@ import {
 import { parseSafeExternalUri } from '@/common/webviewUri';
 import { applyNativeExcelEdits } from '@/provider/nativeExcelBridge';
 import {
+    createWindowsWorkbookExclusive,
+    saveWindowsWorkbookInPlace,
+    type LocalFileIdentitySnapshot,
+} from '@/provider/portableFileSave';
+import {
     assertExistingUriOoxmlPackageUnsignedForMutation,
     assertUriOoxmlPackageUnsignedForMutation,
     emitFileOfficeOpen,
     emitVirtualOfficeOpen,
     getEmbeddedSpreadsheetReadOnlyState,
+    getExistingLocalFileIdentityForMutation,
     isVirtualUri,
     requiresNativeExcelForEditing,
     supportsNativeMacroEditing,
@@ -130,6 +136,7 @@ export function handleCommonEvent(
     lifecycle?: OfficeDocumentLifecycle
 ): void {
     let nativeLoadGeneration: string | undefined;
+    let loadedLocalFileSnapshot: LocalFileIdentitySnapshot | undefined;
     let sendQueue: Promise<void> = Promise.resolve();
     let restoredSheets = lifecycle?.restoredSheets;
     let restoredSourceSha256 = lifecycle?.restoredSourceSha256;
@@ -141,6 +148,7 @@ export function handleCommonEvent(
               resolve: () => void;
               reject: (error: Error) => void;
               timer: ReturnType<typeof setTimeout>;
+              sourceSnapshot?: LocalFileIdentitySnapshot;
           }
         | undefined;
     let pendingSaveAs:
@@ -150,6 +158,7 @@ export function handleCommonEvent(
               resolve: () => void;
               reject: (error: Error) => void;
               timer: ReturnType<typeof setTimeout>;
+              sourceSnapshot?: LocalFileIdentitySnapshot;
           }
         | undefined;
     let pendingBackup:
@@ -190,6 +199,7 @@ export function handleCommonEvent(
             await refreshReadOnlyState();
             if (isVirtualUri(uri)) {
                 nativeLoadGeneration = undefined;
+                loadedLocalFileSnapshot = undefined;
                 await emitVirtualOfficeOpen(handler, uri, {
                     backupSheets: restoredSheets,
                     backupSourceSha256: restoredSourceSha256,
@@ -201,7 +211,7 @@ export function handleCommonEvent(
             nativeLoadGeneration = supportsNativeWorkbookObjectEditing(uri)
                 ? randomUUID()
                 : undefined;
-            await emitFileOfficeOpen(handler, uri, {
+            loadedLocalFileSnapshot = await emitFileOfficeOpen(handler, uri, {
                 nativeLoadGeneration,
                 backupSheets: restoredSheets,
                 backupSourceSha256: restoredSourceSha256,
@@ -254,6 +264,7 @@ export function handleCommonEvent(
             promise,
             resolve: resolveRequest,
             reject: rejectRequest,
+            sourceSnapshot: loadedLocalFileSnapshot,
             timer: setTimeout(() => {
                 if (pendingSave === request) {
                     pendingSave = undefined;
@@ -284,6 +295,7 @@ export function handleCommonEvent(
             promise,
             resolve: resolveRequest,
             reject: rejectRequest,
+            sourceSnapshot: loadedLocalFileSnapshot,
             timer: setTimeout(() => {
                 if (pendingSaveAs === request) {
                     pendingSaveAs = undefined;
@@ -446,14 +458,29 @@ export function handleCommonEvent(
                     throw new Error('Read-only spreadsheets must be saved to a new file.');
                 }
                 await assertUriOoxmlPackageUnsignedForMutation(uri);
+                const savedSha256 = createHash('sha256')
+                    .update(bytes)
+                    .digest('hex');
                 fileSaveTimes[uri.toString()] = Date.now();
-                await workspace.fs.writeFile(uri, bytes);
+                if (uri.scheme === 'file' && process.platform === 'win32') {
+                    const authorizedSource = pendingSave?.sourceSnapshot;
+                    if (!authorizedSource) {
+                        throw new Error(
+                            'The workbook must be reloaded before it can be saved safely.'
+                        );
+                    }
+                    loadedLocalFileSnapshot = await saveWindowsWorkbookInPlace(
+                        uri.fsPath,
+                        bytes,
+                        authorizedSource
+                    );
+                } else {
+                    await workspace.fs.writeFile(uri, bytes);
+                }
                 fileSaveTimes[uri.toString()] = Date.now();
                 completeSave();
                 handler.emit('saveDone', {
-                    sourceSha256: createHash('sha256')
-                        .update(bytes)
-                        .digest('hex'),
+                    sourceSha256: savedSha256,
                 });
             } catch (error) {
                 const saveError =
@@ -488,6 +515,15 @@ export function handleCommonEvent(
                         packageSignatureBlockedMessage(state.readOnlyReason)
                     );
                 }
+                if (
+                    uri.scheme === 'file' &&
+                    process.platform === 'win32' &&
+                    !pendingSaveAs?.sourceSnapshot
+                ) {
+                    throw new Error(
+                        'The workbook must be reloaded before it can be saved safely.'
+                    );
+                }
                 const ext = (payload?.ext ?? 'xlsx').toLowerCase();
                 const format = SAVE_FORMATS[ext];
                 if (!format || !Array.isArray(payload?.content)) {
@@ -517,19 +553,54 @@ export function handleCommonEvent(
                     return;
                 }
 
+                const savingInPlace = target.toString() === uri.toString();
                 await assertUriOoxmlPackageUnsignedForMutation(uri);
-                if (target.toString() !== uri.toString()) {
-                    await assertExistingUriOoxmlPackageUnsignedForMutation(target);
+                let existingWindowsTarget: LocalFileIdentitySnapshot | undefined;
+                if (!savingInPlace) {
+                    if (
+                        target.scheme === 'file' &&
+                        process.platform === 'win32'
+                    ) {
+                        existingWindowsTarget =
+                            await getExistingLocalFileIdentityForMutation(target);
+                    } else {
+                        await assertExistingUriOoxmlPackageUnsignedForMutation(target);
+                    }
                 }
 
+                const savedSha256 = createHash('sha256')
+                    .update(bytes)
+                    .digest('hex');
                 fileSaveTimes[target.toString()] = Date.now();
-                await workspace.fs.writeFile(target, bytes);
+                if (target.scheme === 'file' && process.platform === 'win32') {
+                    if (savingInPlace) {
+                        const authorizedSource = pendingSaveAs?.sourceSnapshot;
+                        if (!authorizedSource) {
+                            throw new Error(
+                                'The workbook must be reloaded before it can be saved safely.'
+                            );
+                        }
+                        loadedLocalFileSnapshot = await saveWindowsWorkbookInPlace(
+                            target.fsPath,
+                            bytes,
+                            authorizedSource
+                        );
+                    } else if (existingWindowsTarget) {
+                        await saveWindowsWorkbookInPlace(
+                            target.fsPath,
+                            bytes,
+                            existingWindowsTarget
+                        );
+                    } else {
+                        await createWindowsWorkbookExclusive(target.fsPath, bytes);
+                    }
+                } else {
+                    await workspace.fs.writeFile(target, bytes);
+                }
                 fileSaveTimes[target.toString()] = Date.now();
                 completeSave();
                 handler.emit('saveDone', {
-                    sourceSha256: createHash('sha256')
-                        .update(bytes)
-                        .digest('hex'),
+                    sourceSha256: savedSha256,
                 });
                 if (!providerSaveAs) {
                     await vscode.commands.executeCommand(
